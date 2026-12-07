@@ -7,8 +7,15 @@ import {
   ChevronRight, Menu, X, Bell, ArrowUpRight, CircleDollarSign, ClipboardList,
   CheckCircle2, AlertCircle, Sparkles, RefreshCw, ShieldCheck
 } from 'lucide-react';
+import { auth } from "./firebase";
+import { saveWebsiteData, subscribeWebsiteData } from "./firebaseData";
+import {
+  onAuthStateChanged, signInWithEmailAndPassword, signOut, setPersistence,
+  browserLocalPersistence, browserSessionPersistence
+} from "firebase/auth";
 
 const STORAGE_KEY = 'leod_studio_excel_data_v1';
+const ADMIN_UID = import.meta.env.VITE_FIREBASE_ADMIN_UID;
 const ADMIN_KEY = 'leod_studio_admin_session';
 const today = new Date().toISOString().slice(0,10);
 const seed = {
@@ -49,32 +56,42 @@ const readData=()=>{try{return {...seed,...JSON.parse(localStorage.getItem(STORA
 
 function App(){
  const [data,setData]=useState(readData); const [active,setActive]=useState('dashboard'); const [query,setQuery]=useState(''); const [modal,setModal]=useState(null); const [draft,setDraft]=useState({}); const [toast,setToast]=useState(''); const [mobile,setMobile]=useState(false); 
-const [logged, setLogged] = useState(
-  localStorage.getItem(ADMIN_KEY) === '1'
-);
-
-const [isAdminRoute, setIsAdminRoute] = useState(
-  window.location.hash === '#admin'
-);
- const [login, setLogin] = useState(() => {
-  const saved = localStorage.getItem('LEOD_ADMIN_REMEMBER');
-
-  if (saved) {
-    try {
-      return JSON.parse(saved);
-    } catch {
-      return { email: '', password: '' };
-    }
-  }
-
-  return { email: '', password: '' };
-});
-
-const [rememberPassword, setRememberPassword] = useState(
-  localStorage.getItem('LEOD_ADMIN_REMEMBER') !== null
-);
- const fileRef=useRef(null);
+const [logged, setLogged] = useState(false);
+const [authReady, setAuthReady] = useState(false);
+const [isAdminRoute, setIsAdminRoute] = useState(window.location.hash === '#admin');
+const [login, setLogin] = useState({ email: '', password: '' });
+const [rememberPassword, setRememberPassword] = useState(true);
+const [loginLoading, setLoginLoading] = useState(false);
+const [cloudReady, setCloudReady] = useState(false);
+const fileRef=useRef(null);
  useEffect(()=>{localStorage.setItem(STORAGE_KEY,JSON.stringify(data))},[data]);
+
+ useEffect(() => {
+   const unsubscribe = onAuthStateChanged(auth, async user => {
+     const allowed = !!user && !!ADMIN_UID && user.uid === ADMIN_UID;
+     setLogged(allowed);
+     setAuthReady(true);
+     if (user && !allowed) {
+       await signOut(auth);
+       setToast('Tài khoản này không có quyền quản trị LEOD STUDIO.');
+     }
+   });
+   return unsubscribe;
+ }, []);
+
+ useEffect(() => {
+   const unsubscribe = subscribeWebsiteData(
+     cloudData => {
+       if (cloudData) setData(current => ({ ...current, ...cloudData }));
+       setCloudReady(true);
+     },
+     error => {
+       console.error('Không thể tải dữ liệu Firestore:', error);
+       setCloudReady(false);
+     }
+   );
+   return unsubscribe;
+ }, []);
  // Theo dõi khi URL chuyển giữa trang chủ và trang Admin
 useEffect(() => {
   const syncRoute = () => {
@@ -91,19 +108,63 @@ useEffect(() => {
  const rows=data[active]||[]; const filtered=useMemo(()=>rows.filter(row=>Object.values(row).join(' ').toLowerCase().includes(query.toLowerCase())),[rows,query]);
  const allBookings=data.bookings||[]; const revenue=allBookings.filter(b=>b.status!=='Đã hủy').reduce((s,b)=>s+Number(b.deposit||0),0)+(data.payments||[]).filter(p=>p.status==='Thành công').reduce((s,p)=>s+Number(p.amount||0),0);
  const add=()=>{setDraft({});setModal({type:'add',key:active})}; const edit=row=>{setDraft({...row});setModal({type:'edit',key:active})};
- const save=()=>{const key=modal.key;const current=data[key]||[];const item={...draft,id:draft.id||Math.max(0,...current.map(x=>Number(x.id)||0))+1}; if(key==='bookings'&&!item.code)item.code=`LEO-${String(item.id).padStart(4,'0')}`;setData(d=>({...d,[key]:draft.id?d[key].map(x=>x.id===draft.id?item:x):[item,...d[key]]}));setModal(null);setToast('Đã lưu dữ liệu thành công')};
- const remove=row=>{if(!confirm('Bạn chắc chắn muốn xóa dữ liệu này?'))return;setData(d=>({...d,[active]:d[active].filter(x=>x.id!==row.id)}));setToast('Đã xóa dữ liệu')};
+ const commitData = async next => {
+   if (!auth.currentUser || auth.currentUser.uid !== ADMIN_UID) throw new Error('Phiên Admin Firebase không hợp lệ. Vui lòng đăng nhập lại.');
+   await saveWebsiteData(next);
+   setData(next);
+ };
+ const save=async()=>{
+   const key=modal.key, current=data[key]||[];
+   const item={...draft,id:draft.id||Math.max(0,...current.map(x=>Number(x.id)||0))+1};
+   if(key==='bookings'&&!item.code)item.code=`LEO-${String(item.id).padStart(4,'0')}`;
+   const next={...data,[key]:draft.id?current.map(x=>x.id===draft.id?item:x):[item,...current]};
+   try { await commitData(next); setModal(null); setToast('Đã lưu và đồng bộ Firebase'); }
+   catch(e) { console.error(e); alert(e.message||'Không thể lưu dữ liệu lên Firebase.'); }
+ };
+ const remove=async row=>{
+   if(!confirm('Bạn chắc chắn muốn xóa dữ liệu này?'))return;
+   const next={...data,[active]:(data[active]||[]).filter(x=>x.id!==row.id)};
+   try { await commitData(next); setToast('Đã xóa và đồng bộ Firebase'); }
+   catch(e) { console.error(e); alert(e.message||'Không thể xóa dữ liệu trên Firebase.'); }
+ };
  const exportExcel=()=>{const wb=XLSX.utils.book_new();Object.entries(data).forEach(([key,items])=>{const ws=XLSX.utils.json_to_sheet(items);XLSX.utils.book_append_sheet(wb,ws,key.slice(0,31))});const ws=XLSX.utils.aoa_to_sheet([['LEOD STUDIO — DATA BACKUP'],['Ngày xuất',new Date().toLocaleString('vi-VN')],['Lưu ý','Không đổi tên các sheet để nhập lại tự động']]);XLSX.utils.book_append_sheet(wb,ws,'HuongDan');XLSX.writeFile(wb,`LeoD_Studio_Data_${today}.xlsx`);setToast('Đã xuất toàn bộ dữ liệu ra Excel')};
- const importExcel=async file=>{try{const wb=XLSX.read(await file.arrayBuffer(),{type:'array'});const next={...data};let count=0;Object.keys(next).forEach(key=>{const sheet=wb.Sheets[key];if(sheet){const parsed=XLSX.utils.sheet_to_json(sheet,{defval:''});next[key]=parsed.map((r,i)=>({...r,id:Number(r.id)||i+1}));count+=parsed.length}});if(!count)throw new Error('Không tìm thấy sheet dữ liệu hợp lệ. Hãy dùng file Excel mẫu được xuất từ website.');setData(next);setToast(`Đã nhập ${count} dòng dữ liệu từ Excel`)}catch(e){alert(e.message||'Không thể đọc file Excel')}finally{if(fileRef.current)fileRef.current.value=''}};
- const reset=()=>{if(confirm('Khôi phục dữ liệu mẫu? Dữ liệu hiện tại sẽ bị thay thế.')){setData(seed);setToast('Đã khôi phục dữ liệu mẫu')}};
+ const importExcel=async file=>{
+    try {
+      const wb = XLSX.read(await file.arrayBuffer(), { type: 'array' });
+      const next = { ...data };
+      let count = 0;
+
+      Object.keys(next).forEach(key => {
+        const sheet = wb.Sheets[key];
+        if (sheet) {
+          const parsed = XLSX.utils.sheet_to_json(sheet, { defval: '' });
+          next[key] = parsed.map((r, i) => ({ ...r, id: Number(r.id) || i + 1 }));
+          count += parsed.length;
+        }
+      });
+
+      if (!count) {
+        throw new Error('Không tìm thấy sheet dữ liệu hợp lệ. Hãy dùng file Excel mẫu được xuất từ website.');
+      }
+
+      // Tải bản sao lưu Excel trước khi thay thế dữ liệu.
+      exportExcel();
+      await commitData(next);
+      setToast(`Đã sao lưu, nhập ${count} dòng và đồng bộ lên Firebase`);
+    } catch (e) {
+      console.error('Lỗi nhập Excel / đồng bộ Firebase:', e);
+      alert(e.message || 'Không thể đọc file Excel hoặc đồng bộ Firebase.');
+    } finally {
+      if (fileRef.current) fileRef.current.value = '';
+    }
+  };
+ const reset=async()=>{if(confirm('Khôi phục dữ liệu mẫu? Dữ liệu hiện tại sẽ bị thay thế trên tất cả thiết bị.')){try{await commitData(seed);setToast('Đã khôi phục dữ liệu mẫu trên Firebase')}catch(e){alert(e.message||'Không thể khôi phục dữ liệu')}}};
  // Đăng xuất và quay về trang chủ
-const logout = () => {
+const logout = async () => {
+  try { await signOut(auth); } catch (e) { console.error('Lỗi đăng xuất Firebase:', e); }
   localStorage.removeItem(ADMIN_KEY);
-
   setLogged(false);
-
   window.location.hash = '';
-
   setIsAdminRoute(false);
 };
 
@@ -112,7 +173,14 @@ if (!isAdminRoute) {
   return (
     <PublicSite
       data={data}
-      setData={setData}
+      setData={async updater => {
+        const next = typeof updater === 'function' ? updater(data) : updater;
+        setData(next);
+        if (auth.currentUser?.uid === ADMIN_UID) {
+          try { await saveWebsiteData(next); }
+          catch (e) { console.error('Lỗi đồng bộ thay đổi:', e); }
+        }
+      }}
       onAdmin={() => {
         window.location.hash = 'admin';
         setIsAdminRoute(true);
@@ -120,8 +188,12 @@ if (!isAdminRoute) {
     />
   );
 }
-// Nếu đang ở trang Admin nhưng chưa đăng nhập
+// Chờ Firebase xác định phiên đăng nhập trước khi hiển thị form.
+if (!authReady) {
+  return <div className="leo-login"><div className="login-card"><p>Đang kiểm tra phiên đăng nhập Firebase...</p></div></div>;
+}
 
+// Nếu đang ở trang Admin nhưng chưa đăng nhập
 if (!logged) {
   return (
     <div className="leo-login">
@@ -166,51 +238,32 @@ if (!logged) {
         />
 
         <label className="remember-password">
-          <input
-            type="checkbox"
-            checked={rememberPassword}
-            onChange={e => {
-              const checked = e.target.checked;
-
-              setRememberPassword(checked);
-
-              if (!checked) {
-                localStorage.removeItem('LEOD_ADMIN_REMEMBER');
-              }
-            }}
-          />
-          <span>Ghi nhớ tài khoản và mật khẩu trên trình duyệt này</span>
+          <input type="checkbox" checked={rememberPassword} onChange={e => setRememberPassword(e.target.checked)} />
+          <span>Duy trì đăng nhập trên trình duyệt này</span>
         </label>
 
-        <button
-          className="leo-primary full"
-          onClick={() => {
-            if (!login.email.trim() || !login.password) {
-              alert('Vui lòng nhập đầy đủ tài khoản và mật khẩu');
-              return;
+        <button className="leo-primary full" disabled={loginLoading} onClick={async () => {
+          if (!login.email.trim() || !login.password) {
+            alert('Vui lòng nhập đầy đủ email và mật khẩu'); return;
+          }
+          if (!ADMIN_UID) {
+            alert('Thiếu VITE_FIREBASE_ADMIN_UID trong file .env. Hãy cấu hình UID Admin trước.'); return;
+          }
+          setLoginLoading(true);
+          try {
+            await setPersistence(auth, rememberPassword ? browserLocalPersistence : browserSessionPersistence);
+            const credential = await signInWithEmailAndPassword(auth, login.email.trim(), login.password);
+            if (credential.user.uid !== ADMIN_UID) {
+              await signOut(auth);
+              throw new Error('Tài khoản này không phải Admin được cấp quyền.');
             }
-
-            if (
-              login.email === 'admin@leodstudio.vn' &&
-              login.password === 'admin'
-            ) {
-              if (rememberPassword) {
-                localStorage.setItem(
-                  'LEOD_ADMIN_REMEMBER',
-                  JSON.stringify(login)
-                );
-              } else {
-                localStorage.removeItem('LEOD_ADMIN_REMEMBER');
-              }
-
-              localStorage.setItem(ADMIN_KEY, '1');
-              setLogged(true);
-            } else {
-              alert('Sai tài khoản hoặc mật khẩu');
-            }
-          }}
-        >
-          Đăng nhập hệ thống
+            setLogin({ email: '', password: '' });
+          } catch (e) {
+            console.error('Firebase login error:', e);
+            alert(e.code === 'auth/invalid-credential' ? 'Email hoặc mật khẩu không chính xác.' : (e.message || 'Đăng nhập Firebase thất bại.'));
+          } finally { setLoginLoading(false); }
+        }}>
+          {loginLoading ? 'Đang đăng nhập...' : 'Đăng nhập hệ thống'}
           <ChevronRight size={16} />
         </button>
 
@@ -220,7 +273,7 @@ if (!logged) {
 }
 
  return <div className="leo-app"><aside className={`leo-sidebar ${mobile?'open':''}`}><div className="leo-brand"><div className="leo-mark">L</div><div><b>LEOD STUDIO</b><small>CREATIVE MANAGEMENT</small></div><button className="mobile-close" onClick={()=>setMobile(false)}><X/></button></div><div className="nav-scroll">{modules.map(group=><section key={group.group}><p className="nav-group-title">{group.group}</p>{group.items.map(([key,label,Icon])=><button key={key} className={`leo-nav ${active===key?'selected':''}`} onClick={()=>{setActive(key);setQuery('');setMobile(false)}}><Icon size={17}/><span>{label}</span>{key==='excel'&&<span className="nav-tag">XLSX</span>}</button>)}</section>)}</div><div className="sidebar-profile"><div className="profile-avatar">L</div><div><b>Administrator</b><small>Quản trị viên</small></div><button title="Đăng xuất" onClick={logout}><LogOut size={16}/></button></div></aside>
- <main className="leo-main"><header className="leo-topbar"><button className="mobile-toggle" onClick={()=>setMobile(true)}><Menu/></button><div><span>LEOD STUDIO / MANAGEMENT</span><b>{titles[active]}</b></div><div className="top-actions"><span className="system-live"><i/> Dữ liệu lưu trên thiết bị</span><button className="top-icon" title="Làm mới" onClick={()=>{setData(readData());setToast('Đã đồng bộ dữ liệu trình duyệt')}}><RefreshCw size={17}/></button><div className="top-avatar">AD</div></div></header>
+ <main className="leo-main"><header className="leo-topbar"><button className="mobile-toggle" onClick={()=>setMobile(true)}><Menu/></button><div><span>LEOD STUDIO / MANAGEMENT</span><b>{titles[active]}</b></div><div className="top-actions"><span className="system-live"><i/> {cloudReady ? 'Đã kết nối Firebase realtime' : 'Đang kết nối Firebase...'}</span><button className="top-icon" title="Làm mới" onClick={()=>window.location.reload()}><RefreshCw size={17}/></button><div className="top-avatar">AD</div></div></header>
  <div className="leo-content">{active==='dashboard'?<Dashboard data={data} revenue={revenue} setActive={setActive}/>:active==='reports'?<Reports data={data}/>:active==='excel'?<ExcelCenter exportExcel={exportExcel} fileRef={fileRef} importExcel={importExcel} reset={reset} data={data}/>:<>
  <div className="leo-page-head"><div><div className="eyebrow">LEOD STUDIO / WORKSPACE</div><h1>{titles[active]}</h1><p>Quản lý và cập nhật dữ liệu studio tập trung.</p></div><button className="leo-primary" onClick={add}><Plus size={16}/> Thêm mới</button></div>
  {active==='payroll'&&<div className="info-banner"><Sparkles size={17}/> Công theo khách đang tính theo đơn giá từng dòng. Mặc định có thể đặt 200.000đ/khách và điều chỉnh theo nhân viên.</div>}
@@ -323,6 +376,6 @@ function PublicSite({data,setData,onAdmin}){
 
 function Dashboard({data,revenue,setActive}){const count=k=>(data[k]||[]).length;const paid=(data.payments||[]).filter(x=>x.status==='Thành công').reduce((s,x)=>s+Number(x.amount||0),0);const pending=(data.bookings||[]).filter(x=>x.status==='Chờ xác nhận').length;const cards=[['Lịch chụp',count('bookings'),CalendarDays],['Khách hàng',count('customers'),Users],['Concept',count('concepts'),Images],['Nhân sự',count('staff'),UserRound]];return <><div className="leo-page-head"><div><div className="eyebrow">WEDNESDAY · STUDIO OVERVIEW</div><h1>Chào mừng trở lại.</h1><p>Tổng quan hoạt động kinh doanh của LEOD STUDIO.</p></div><div className="today-pill"><Sparkles size={15}/> {new Date().toLocaleDateString('vi-VN',{weekday:'long',day:'2-digit',month:'long',year:'numeric'})}</div></div><div className="overview-cards">{cards.map(([label,value,Icon])=><div className="overview-card" key={label}><div className="overview-icon"><Icon size={19}/></div><span>{label}</span><strong>{value}</strong><small>Đang được quản lý</small></div>)}</div><div className="overview-grid"><div className="overview-panel"><div className="panel-title"><div><span className="eyebrow">FINANCIAL SNAPSHOT</span><h3>Tổng quan tài chính</h3></div><button className="leo-text-btn" onClick={()=>setActive('reports')}>Xem báo cáo <ArrowUpRight size={14}/></button></div><div className="finance-highlight"><span>Tổng tiền đã ghi nhận</span><b>{money(paid+revenue)}</b><small>Đã thanh toán + tiền cọc booking</small></div><div className="finance-mini"><div><span>Khoản chi</span><b>{money((data.expenses||[]).reduce((s,x)=>s+Number(x.amount||0),0))}</b></div><div><span>Thanh toán thành công</span><b>{money(paid)}</b></div></div></div><div className="overview-panel"><div className="panel-title"><div><span className="eyebrow">NEEDS ATTENTION</span><h3>Cần xử lý</h3></div><Bell size={18}/></div><button className="attention-row" onClick={()=>setActive('bookings')}><span className="attention-icon"><CalendarDays size={17}/></span><span><b>{pending} booking</b><small>Đang chờ xác nhận</small></span><ChevronRight size={16}/></button><button className="attention-row" onClick={()=>setActive('excel')}><span className="attention-icon"><FileSpreadsheet size={17}/></span><span><b>Sao lưu dữ liệu</b><small>Xuất file Excel định kỳ</small></span><ChevronRight size={16}/></button></div></div><div className="overview-panel latest-panel"><div className="panel-title"><div><span className="eyebrow">LATEST BOOKINGS</span><h3>Lịch đặt chụp gần đây</h3></div><button className="leo-text-btn" onClick={()=>setActive('bookings')}>Tất cả booking <ArrowUpRight size={14}/></button></div><DataTable active="bookings" rows={[...(data.bookings||[])].slice(0,5)} compact/></div></>}
 function DataTable({active,rows,edit,remove,compact}){const cols={customers:[['name','Khách hàng'],['phone','Điện thoại'],['email','Email'],['address','Địa chỉ']],bookings:[['code','Mã booking'],['customer','Khách hàng'],['date','Ngày chụp'],['time','Giờ'],['service','Dịch vụ'],['total','Tổng tiền'],['status','Trạng thái'],['payment','Thanh toán']],concepts:[['name','Concept'],['slug','Slug'],['description','Mô tả'],['price','Giá'],['link','Link Facebook'],['status','Trạng thái']],services:[['name','Dịch vụ'],['price','Giá'],['duration','Thời lượng'],['description','Mô tả'],['status','Trạng thái']],staff:[['name','Nhân viên'],['phone','Điện thoại'],['role','Vị trí'],['salary','Lương cơ bản'],['status','Trạng thái']],payments:[['bookingCode','Booking'],['customer','Khách hàng'],['date','Ngày'],['amount','Số tiền'],['method','Phương thức'],['status','Trạng thái']],expenses:[['date','Ngày'],['category','Danh mục'],['description','Nội dung'],['amount','Số tiền']],payroll:[['staff','Nhân viên'],['period','Kỳ lương'],['shiftCount','Số ca'],['guestCount','Số khách'],['ratePerGuest','Tiền/khách'],['amount','Tổng tiền']],feedback:[['customer','Khách hàng'],['bookingCode','Booking'],['rating','Số sao'],['content','Nội dung'],['date','Ngày']],timeoff:[['staff','Nhân viên'],['from','Từ ngày'],['to','Đến ngày'],['reason','Lý do'],['status','Trạng thái']],shifts:[['staff','Nhân viên'],['day','Thứ'],['start','Bắt đầu'],['end','Kết thúc'],['active','Áp dụng']]};const columns=cols[active]||[];return <div className="leo-table-wrap"><table className="leo-table"><thead><tr>{columns.map(([key,label])=><th key={key}>{label}</th>)}{!compact&&<th className="action-col">THAO TÁC</th>}</tr></thead><tbody>{rows.map(row=><tr key={row.id}>{columns.map(([key])=><td key={key}>{key==='total'||key==='deposit'||key==='amount'||key==='price'||key==='salary'||key==='ratePerGuest'?money(row[key]):key==='status'||key==='payment'?<span className={`leo-status ${String(row[key]).includes('Hoàn thành')||String(row[key]).includes('Thành công')||String(row[key]).includes('Đã xác nhận')?'good':String(row[key]).includes('Chờ')?'wait':''}`}>{row[key]||'—'}</span>:key==='rating'?`${row[key]||0}/5`:String(row[key]??'—')}</td>)}{!compact&&<td><div className="row-actions"><button title="Sửa" onClick={()=>edit(row)}><Pencil size={15}/></button><button title="Xóa" onClick={()=>remove(row)}><Trash2 size={15}/></button></div></td>}</tr>)}{!rows.length&&<tr><td colSpan={columns.length+(!compact?1:0)} className="empty-table"><ClipboardList size={25}/><b>Chưa có dữ liệu</b><span>Thêm mới hoặc nhập dữ liệu từ Excel để bắt đầu.</span></td></tr>}</tbody></table></div>}
-function ExcelCenter({exportExcel,fileRef,importExcel,reset,data}){const total=Object.values(data).reduce((s,v)=>s+v.length,0);return <><div className="leo-page-head"><div><div className="eyebrow">IMPORT · EXPORT · BACKUP</div><h1>Trung tâm dữ liệu Excel</h1><p>Nhập dữ liệu từ Excel và xuất toàn bộ hệ thống thành một workbook.</p></div><div className="excel-badge"><FileSpreadsheet size={22}/> XLSX WORKSPACE</div></div><div className="excel-hero"><div className="excel-hero-copy"><span className="eyebrow">YOUR DATA, YOUR CONTROL</span><h2>Mọi dữ liệu studio<br/><i>trong một bảng tính.</i></h2><p>Không cần backend, không cần MySQL. Website lưu dữ liệu trên trình duyệt và cho phép bạn chủ động nhập / xuất file Excel.</p><div className="excel-buttons"><button className="leo-primary" onClick={exportExcel}><Download size={16}/> Xuất toàn bộ Excel</button><button className="leo-light-btn" onClick={()=>fileRef.current?.click()}><Upload size={16}/> Nhập file Excel</button><input ref={fileRef} hidden type="file" accept=".xlsx,.xls,.csv" onChange={e=>e.target.files?.[0]&&importExcel(e.target.files[0])}/></div></div><div className="excel-graphic"><div className="sheet-card"><div className="sheet-top"><span/><span/><span/></div><div className="sheet-symbol"><FileSpreadsheet size={58}/></div><b>LEOD_STUDIO_DATA.xlsx</b><small>ALL WORKSPACE DATA</small><div className="sheet-lines"><i/><i/><i/><i/></div></div></div></div><div className="excel-stats"><div><span>Tổng bản ghi</span><b>{total}</b></div><div><span>Nhóm dữ liệu</span><b>{Object.keys(data).length}</b></div><div><span>Trạng thái lưu</span><b className="saved-state"><CheckCircle2 size={16}/> Đã lưu trên máy</b></div></div><div className="excel-instructions"><div><span className="step-no">01</span><h3>Xuất dữ liệu</h3><p>Tải workbook gồm các sheet khách hàng, booking, concept, dịch vụ, nhân viên, thanh toán, chi phí, lương, đánh giá và lịch làm.</p></div><div><span className="step-no">02</span><h3>Chỉnh sửa trong Excel</h3><p>Giữ nguyên tên sheet và tên cột. Có thể thêm, sửa hoặc xóa dòng dữ liệu trực tiếp trong Excel.</p></div><div><span className="step-no">03</span><h3>Nhập lại website</h3><p>Chọn file đã chỉnh sửa. Các sheet tương ứng sẽ được cập nhật vào dữ liệu đang lưu trong trình duyệt.</p></div></div><div className="excel-warning"><AlertCircle size={18}/><div><b>Lưu ý về lưu trữ</b><p>Dữ liệu được lưu trong trình duyệt trên thiết bị hiện tại. File Excel không tự đồng bộ giữa nhiều máy; sau khi chỉnh sửa file Excel, hãy nhập lại website. Nên xuất file sao lưu định kỳ.</p></div></div><button className="reset-data" onClick={reset}>Khôi phục dữ liệu mẫu</button></>}
+function ExcelCenter({exportExcel,fileRef,importExcel,reset,data}){const total=Object.values(data).reduce((s,v)=>s+v.length,0);return <><div className="leo-page-head"><div><div className="eyebrow">IMPORT · EXPORT · BACKUP</div><h1>Trung tâm dữ liệu Excel</h1><p>Nhập dữ liệu từ Excel và xuất toàn bộ hệ thống thành một workbook.</p></div><div className="excel-badge"><FileSpreadsheet size={22}/> XLSX WORKSPACE</div></div><div className="excel-hero"><div className="excel-hero-copy"><span className="eyebrow">YOUR DATA, YOUR CONTROL</span><h2>Mọi dữ liệu studio<br/><i>trong một bảng tính.</i></h2><p>Dữ liệu được lưu trên Firebase và đồng bộ giữa các thiết bị. Bạn vẫn có thể nhập / xuất Excel để sao lưu.</p><div className="excel-buttons"><button className="leo-primary" onClick={exportExcel}><Download size={16}/> Xuất toàn bộ Excel</button><button className="leo-light-btn" onClick={()=>fileRef.current?.click()}><Upload size={16}/> Nhập file Excel</button><input ref={fileRef} hidden type="file" accept=".xlsx,.xls,.csv" onChange={e=>e.target.files?.[0]&&importExcel(e.target.files[0])}/></div></div><div className="excel-graphic"><div className="sheet-card"><div className="sheet-top"><span/><span/><span/></div><div className="sheet-symbol"><FileSpreadsheet size={58}/></div><b>LEOD_STUDIO_DATA.xlsx</b><small>ALL WORKSPACE DATA</small><div className="sheet-lines"><i/><i/><i/><i/></div></div></div></div><div className="excel-stats"><div><span>Tổng bản ghi</span><b>{total}</b></div><div><span>Nhóm dữ liệu</span><b>{Object.keys(data).length}</b></div><div><span>Trạng thái lưu</span><b className="saved-state"><CheckCircle2 size={16}/> Firebase Cloud</b></div></div><div className="excel-instructions"><div><span className="step-no">01</span><h3>Xuất dữ liệu</h3><p>Tải workbook gồm các sheet khách hàng, booking, concept, dịch vụ, nhân viên, thanh toán, chi phí, lương, đánh giá và lịch làm.</p></div><div><span className="step-no">02</span><h3>Chỉnh sửa trong Excel</h3><p>Giữ nguyên tên sheet và tên cột. Có thể thêm, sửa hoặc xóa dòng dữ liệu trực tiếp trong Excel.</p></div><div><span className="step-no">03</span><h3>Nhập lại website</h3><p>Chọn file đã chỉnh sửa. Các sheet tương ứng sẽ được cập nhật vào dữ liệu đang lưu trong trình duyệt.</p></div></div><div className="excel-warning"><AlertCircle size={18}/><div><b>Lưu ý về lưu trữ</b><p>Dữ liệu chính được lưu trên Firestore và đồng bộ giữa các thiết bị. Mỗi lần nhập Excel, website tự tải một file sao lưu trước khi thay thế dữ liệu.</p></div></div><button className="reset-data" onClick={reset}>Khôi phục dữ liệu mẫu</button></>}
 function Reports({data}){const bookings=data.bookings||[];const total=bookings.filter(x=>x.status!=='Đã hủy').reduce((s,x)=>s+Number(x.total||0),0);const paid=(data.payments||[]).filter(x=>x.status==='Thành công').reduce((s,x)=>s+Number(x.amount||0),0);const deposits=bookings.reduce((s,x)=>s+Number(x.deposit||0),0);const expenses=(data.expenses||[]).reduce((s,x)=>s+Number(x.amount||0),0);const payroll=(data.payroll||[]).reduce((s,x)=>s+Number(x.amount||0),0);return <><div className="leo-page-head"><div><div className="eyebrow">BUSINESS INTELLIGENCE</div><h1>Báo cáo kinh doanh</h1><p>Tổng hợp nhanh doanh thu, dòng tiền và chi phí từ dữ liệu hiện có.</p></div></div><div className="report-grid">{[['Giá trị booking',money(total)],['Đã thu thanh toán',money(paid+deposits)],['Tổng chi phí',money(expenses)],['Tổng lương',money(payroll)],['Lợi nhuận tạm tính',money(paid+deposits-expenses-payroll)],['Số booking',bookings.length]].map(([k,v])=><div className="report-card" key={k}><span>{k}</span><b>{v}</b></div>)}</div><div className="overview-panel"><div className="panel-title"><div><span className="eyebrow">REPORT DATA</span><h3>Chi tiết theo nhóm</h3></div></div><div className="report-lines">{[['Booking',bookings.length],['Khách hàng',(data.customers||[]).length],['Concept',(data.concepts||[]).length],['Dịch vụ',(data.services||[]).length],['Nhân viên',(data.staff||[]).length],['Giao dịch',(data.payments||[]).length]].map(([k,v])=><div key={k}><span>{k}</span><b>{v}</b></div>)}</div></div><p className="report-note">Báo cáo được tính từ dữ liệu đang lưu trên trình duyệt. Doanh thu booking và tiền đã thu là hai chỉ số khác nhau; cần đối soát cọc / thanh toán để tránh cộng trùng.</p></>}
 export default App;
